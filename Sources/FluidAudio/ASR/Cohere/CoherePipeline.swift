@@ -895,6 +895,8 @@ public actor CoherePipeline {
         /// Time in the word timestamp heads and the host alignment, summed
         /// over the windows (0 without heads).
         public let alignmentSeconds: Double
+        /// The words again, told the names; nil where they changed nothing.
+        public var told: [WordTiming]?
 
         public init(
             text: String,
@@ -955,6 +957,8 @@ public actor CoherePipeline {
         /// Japanese and Chinese per decoder piece, and guesses from the text
         /// when the language was detected.
         let language: CohereAsrConfig.Language?
+        /// What to lean towards, in a second writing.
+        var names: CohereNames?
 
         init(
             models: LoadedModels,
@@ -1010,6 +1014,8 @@ public actor CoherePipeline {
         /// Token index ranges (into `result.tokenIds`) of the words that
         /// have timings, in order; empty without heads.
         let timedWordTokenRanges: [Range<Int>]
+        /// The window told the names, where that changed a piece.
+        var told: (result: TranscriptionResult, ranges: [Range<Int>])?
     }
 
     /// Mel → encoder → cache-external decode → detokenize for one window of at
@@ -1047,21 +1053,27 @@ public actor CoherePipeline {
 
         // 3) Cache-external decode
         let dec0 = CFAbsoluteTimeGetCurrent()
-        let decoded = try await decodeCacheExternal(
-            encoderHidden: encoderHidden,
-            encoderValidFrames: encoderValid,
-            prompt: settings.prompt,
-            maxNewTokens: settings.budget,
-            repetitionPenalty: settings.repetitionPenalty,
-            noRepeatNgram: settings.noRepeatNgram,
-            decoder: models.decoder,
-            numLayers: models.numDecoderLayers,
-            kvHeads: models.numKVHeads,
-            headDim: models.headDim,
-            cacheLength: models.cacheLength,
-            cacheDType: models.cacheDataType,
-            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
-            crossKV: models.crossKV)
+        // A function, since a window can be written twice.
+        func decode(from parting: CohereNames.Parting? = nil) async throws -> DecodeOutput {
+            try await decodeCacheExternal(
+                encoderHidden: encoderHidden,
+                encoderValidFrames: encoderValid,
+                prompt: settings.prompt,
+                maxNewTokens: settings.budget,
+                repetitionPenalty: settings.repetitionPenalty,
+                noRepeatNgram: settings.noRepeatNgram,
+                decoder: models.decoder,
+                numLayers: models.numDecoderLayers,
+                kvHeads: models.numKVHeads,
+                headDim: models.headDim,
+                cacheLength: models.cacheLength,
+                cacheDType: models.cacheDataType,
+                useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
+                crossKV: models.crossKV,
+                names: settings.names,
+                parting: parting)
+        }
+        let decoded = try await decode()
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
         let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
@@ -1077,45 +1089,56 @@ public actor CoherePipeline {
                     + (decoded.hitCap ? ", hit cap" : ""))
         }
 
-        // 4) Detokenize
-        let text = convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
+        func output(_ decoded: DecodeOutput) throws -> (result: TranscriptionResult, ranges: [Range<Int>]) {
+            // 4) Detokenize
+            let text = convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
 
-        // 5) Word timestamps
-        var wordTimings: [WordTiming]?
-        var tokenTimings: [TokenTiming]?
-        var alignmentError: String?
-        var alignmentSecs: Double = 0
-        var timedRanges: [Range<Int>] = []
-        if let alignment = models.alignment, let inputs = encoded.alignmentInputs {
-            let align0 = CFAbsoluteTimeGetCurrent()
-            let aligned = try autoreleasepool {
-                try alignWords(
-                    tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
-                    featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
-                    timeOffset: timeOffset)
+            // 5) Word timestamps
+            var wordTimings: [WordTiming]?
+            var tokenTimings: [TokenTiming]?
+            var alignmentError: String?
+            var alignmentSecs: Double = 0
+            var timedRanges: [Range<Int>] = []
+            if let alignment = models.alignment, let inputs = encoded.alignmentInputs {
+                let align0 = CFAbsoluteTimeGetCurrent()
+                let aligned = try autoreleasepool {
+                    try alignWords(
+                        tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
+                        featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
+                        timeOffset: timeOffset)
+                }
+                alignmentSecs = CFAbsoluteTimeGetCurrent() - align0
+                wordTimings = aligned.result.wordTimings
+                tokenTimings = aligned.result.tokenTimings
+                alignmentError = aligned.result.alignmentError
+                timedRanges = aligned.timedWordTokenRanges
+                if let alignmentError {
+                    pipelineLogger.warning("\(prefix)Word timestamps: \(alignmentError)")
+                }
             }
-            alignmentSecs = CFAbsoluteTimeGetCurrent() - align0
-            wordTimings = aligned.result.wordTimings
-            tokenTimings = aligned.result.tokenTimings
-            alignmentError = aligned.result.alignmentError
-            timedRanges = aligned.timedWordTokenRanges
-            if let alignmentError {
-                pipelineLogger.warning("\(prefix)Word timestamps: \(alignmentError)")
-            }
+
+            return (
+                TranscriptionResult(
+                    text: text,
+                    tokenIds: decoded.tokens,
+                    encoderSeconds: encoderSecs,
+                    decoderSeconds: decoderSecs,
+                    totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
+                    cappedWindows: decoded.hitCap ? 1 : 0,
+                    wordTimings: wordTimings,
+                    tokenTimings: tokenTimings,
+                    alignmentError: alignmentError,
+                    alignmentSeconds: alignmentSecs), timedRanges
+            )
         }
-
-        let result = TranscriptionResult(
-            text: text,
-            tokenIds: decoded.tokens,
-            encoderSeconds: encoderSecs,
-            decoderSeconds: decoderSecs,
-            totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
-            cappedWindows: decoded.hitCap ? 1 : 0,
-            wordTimings: wordTimings,
-            tokenTimings: tokenTimings,
-            alignmentError: alignmentError,
-            alignmentSeconds: alignmentSecs)
-        return WindowOutput(result: result, timedWordTokenRanges: timedRanges)
+        let (result, timedRanges) = try output(decoded)
+        var window = WindowOutput(result: result, timedWordTokenRanges: timedRanges)
+        // The plain writing stands whatever becomes of the told one.
+        if let parting = decoded.parting, let told = try? await decode(from: parting) {
+            window.told = try? output(told)
+        }
+        try Task.checkCancellation()
+        return window
     }
 
     // MARK: Long-form (sliding-window over the 35 s single-chunk encoder)
@@ -1321,6 +1344,11 @@ public actor CoherePipeline {
     /// Text: pause chunks of a language written without spaces (named, or
     /// detected when every chunk reads as Han or kana) are joined directly;
     /// otherwise the stitched tokens are detokenized.
+    ///
+    /// `names` are words the speaker is likely to say. The text and the words
+    /// are what they are without them; `told` in the result is the words again,
+    /// leaning towards the names, for a caller to take the names from. It is
+    /// nil where they changed nothing, and in Japanese and Chinese.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -1331,12 +1359,17 @@ public actor CoherePipeline {
         noRepeatNgram: Int? = nil,
         chunking: ChunkingMode = .automatic,
         skipSilentWindows: Bool = false,
-        maxConcurrency: Int = 1
+        maxConcurrency: Int = 1,
+        names: [String] = []
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
-        let settings = try WindowSettings(
+        var settings = try WindowSettings(
             models: models, language: language, transcriptMode: transcriptMode,
             maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
+        // A name is a word, so not where words are not set apart.
+        if !names.isEmpty, language?.writesWithoutSpaces == false {
+            settings.names = CohereNames(names, vocabulary: models.vocabulary)
+        }
 
         let sr = CohereAsrConfig.sampleRate
         let windowSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
@@ -1347,9 +1380,11 @@ public actor CoherePipeline {
             if skipSilentWindows, Self.isEffectivelySilent(audio[...]) {
                 return Self.emptyResult(since: total0)
             }
-            return try await Self.transcribeWindow(
-                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
-            ).result
+            let window = try await Self.transcribeWindow(
+                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
+            var result = window.result
+            result.told = window.told?.result.wordTimings
+            return result
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
@@ -1413,7 +1448,7 @@ public actor CoherePipeline {
             text = Self.convertTokensToText(tokens, vocabulary: models.vocabulary)
         }
 
-        return TranscriptionResult(
+        var result = TranscriptionResult(
             text: text,
             tokenIds: tokens,
             encoderSeconds: encoderSecs,
@@ -1424,6 +1459,20 @@ public actor CoherePipeline {
             tokenTimings: models.alignment == nil ? nil : stitched.tokenTimings,
             alignmentError: alignmentErrors.isEmpty ? nil : alignmentErrors.joined(separator: " "),
             alignmentSeconds: alignmentSecs)
+        // Every window as told, or as it was where the names changed nothing.
+        if windows.contains(where: { $0.output.told != nil }) {
+            result.told =
+                Self.stitchWindows(
+                    windows.map { range, output in
+                        (
+                            range,
+                            output.told.map { WindowOutput(result: $0.result, timedWordTokenRanges: $0.ranges) }
+                                ?? output
+                        )
+                    }, vocabulary: models.vocabulary
+                ).wordTimings
+        }
+        return result
     }
 
     private static func emptyResult(since start: CFAbsoluteTime) -> TranscriptionResult {
@@ -1909,6 +1958,8 @@ public actor CoherePipeline {
         let tokens: [Int]
         /// The loop ran out of budget before the model emitted EOS.
         let hitCap: Bool
+        /// Where the names would first have changed a piece.
+        var parting: CohereNames.Parting?
     }
 
     private static func decodeCacheExternal(
@@ -1925,7 +1976,9 @@ public actor CoherePipeline {
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
-        crossKV: MLModel? = nil
+        crossKV: MLModel? = nil,
+        names: CohereNames? = nil,
+        parting: CohereNames.Parting? = nil
     ) async throws -> DecodeOutput {
         // One pool per window around the caches, masks and feature wrappers
         // the loop sets up once; each step drains its own pool inside (#1245).
@@ -1944,7 +1997,9 @@ public actor CoherePipeline {
                 cacheLength: cacheLength,
                 cacheDType: cacheDType,
                 useStaticSelfMask: useStaticSelfMask,
-                crossKV: crossKV)
+                crossKV: crossKV,
+                names: names,
+                parting: parting)
         }
     }
 
@@ -1983,7 +2038,9 @@ public actor CoherePipeline {
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
-        crossKV: MLModel?
+        crossKV: MLModel?,
+        names: CohereNames?,
+        parting: CohereNames.Parting?
     ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
@@ -2110,7 +2167,22 @@ public actor CoherePipeline {
         let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
         var logitBuf: [Float] = []
 
-        for step in 0..<effectiveMax {
+        // Told, a window goes on from where the two writings part, on
+        // what the plain one held there; without its banks, from the start.
+        var start = 0
+        var last = 0
+        var partedAt: Int?
+        if let parting, let state = pingPong, let mask = staticSelfMask,
+            parting.seed(state.writeBanks[(parting.step & 1) ^ 1])
+        {
+            start = parting.step
+            allTokens = Array(parting.consumed.prefix(start))
+            outputTokens = Array(parting.output.prefix(start - (prompt.count - 1)))
+            currentToken = parting.consumed[start]
+            Self.fill(mask, range: 0..<start, with: 0)
+        }
+        for step in start..<effectiveMax {
+            last = step
             // A cancelled transcription stops between steps instead of
             // finishing the window (#1237).
             try Task.checkCancellation()
@@ -2204,7 +2276,7 @@ public actor CoherePipeline {
                 guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
                     throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
                 }
-                if !needsPenalties && logits.dataType == .float32 {
+                if names == nil && !needsPenalties && logits.dataType == .float32 {
                     // Plain greedy: argmax straight off the output buffer, same
                     // vDSP call (and tie / NaN behaviour) as the penalty path.
                     let count = logits.count
@@ -2214,7 +2286,12 @@ public actor CoherePipeline {
                 Self.copyLogitsFloat32(logits, into: &logitBuf)
                 Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
                 Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
-                return Self.argmax(logitBuf)
+                let plain = Self.argmax(logitBuf)
+                guard let names, partedAt == nil else { return plain }
+                let told = names.likeliest(logitBuf, plain: plain, after: outputTokens)
+                if parting != nil { return told }
+                if told != plain { partedAt = step }
+                return plain
             }
             // Record the token that was actually consumed at this step:
             // a prompt token during prompt-feeding (model prediction discarded,
@@ -2238,7 +2315,13 @@ public actor CoherePipeline {
             currentToken = nextToken
         }
 
-        return DecodeOutput(tokens: outputTokens, hitCap: !sawEos)
+        return DecodeOutput(
+            tokens: outputTokens, hitCap: !sawEos,
+            parting: partedAt.map {
+                .init(
+                    step: $0, consumed: allTokens, output: outputTokens,
+                    caches: pingPong?.writeBanks[last & 1] ?? (kCaches + vCaches))
+            })
     }
 
     /// Allocates `count` IOSurface-backed FP16 KV-cache `MLMultiArray`s with shape
