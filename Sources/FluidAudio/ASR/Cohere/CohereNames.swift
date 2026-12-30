@@ -7,12 +7,16 @@ import Foundation
 ///
 /// A piece that carries on a name gains two logits a letter. A name may begin
 /// only with a piece the model found nearly likeliest itself; without that
-/// "mit Jule" came back "YouTube".
+/// "mit Jule" came back "YouTube". Where the likeliest piece is a whole word one
+/// letter from a name ("notes" for "Nodes"), the name begins from further back.
 struct CohereNames: Sendable {
     static let weight: Float = 2
     static let margin: Float = 4
+    static let marginOfNearWord: Float = 9
 
     private let pieces: [Int: String]
+    /// The names of one word, as the vocabulary marks a word's start.
+    private let whole: [String]
     /// The pieces that carry a name on from what is written of it.
     private let next: [String: [(id: Int, letters: Int)]]
 
@@ -36,6 +40,7 @@ struct CohereNames: Sendable {
         }
         guard !next.isEmpty else { return nil }
         (self.pieces, self.next) = (vocabulary, next)
+        whole = names.filter { $0.count >= 4 && !$0.contains(where: \.isWhitespace) }.map { "\u{2581}" + $0 }
     }
 
     /// The likeliest piece after `written`, the names leant towards.
@@ -51,8 +56,31 @@ struct CohereNames: Sendable {
             }
         }
         weigh("")
+        if best.id == plain, let begun = nearWord(plain, logits) { return begun }
         for at in said.indices where said[at] == "\u{2581}" { weigh(String(said[at...])) }
         return best.id
+    }
+
+    /// The likeliest start of a name one letter from the word `plain` is.
+    private func nearWord(_ plain: Int, _ logits: [Float]) -> Int? {
+        guard let word = pieces[plain]?.lowercased() else { return nil }
+        for name in whole where Self.differByOneLetter(word, name.lowercased()) {
+            let starts = (next[""] ?? []).filter { $0.id < logits.count && name.hasPrefix(pieces[$0.id] ?? "?") }
+            guard let start = starts.max(by: { logits[$0.id] < logits[$1.id] }) else { continue }
+            if logits[start.id] >= logits[plain] - Self.marginOfNearWord { return start.id }
+        }
+        return nil
+    }
+
+    /// One letter changed, added or missing.
+    static func differByOneLetter(_ one: String, _ other: String) -> Bool {
+        let a = Array(one)
+        let b = Array(other)
+        guard a != b, abs(a.count - b.count) <= 1 else { return false }
+        let shorter = min(a.count, b.count)
+        let head = zip(a, b).prefix { $0 == $1 }.count
+        let tail = min(zip(a.reversed(), b.reversed()).prefix { $0 == $1 }.count, shorter - head)
+        return max(a.count, b.count) - head - tail == 1
     }
 
     /// Where the plain writing of a window and the told one part, and what the
