@@ -1348,7 +1348,7 @@ public actor CoherePipeline {
     /// `names` are words the speaker is likely to say. The text and the words
     /// are what they are without them; `told` in the result is the words again,
     /// leaning towards the names, for a caller to take the names from. It is
-    /// nil where they changed nothing, and in Japanese and Chinese.
+    /// nil where they changed nothing, and in Japanese and Chinese when named.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -1366,8 +1366,9 @@ public actor CoherePipeline {
         var settings = try WindowSettings(
             models: models, language: language, transcriptMode: transcriptMode,
             maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
-        // A name is a word, so not where words are not set apart.
-        if !names.isEmpty, language?.writesWithoutSpaces == false {
+        // A name is a word, so not where words are not set apart. A detected
+        // language (`nil`) is taken to set them apart.
+        if !names.isEmpty, language?.writesWithoutSpaces != true {
             settings.names = CohereNames(names, vocabulary: models.vocabulary)
         }
 
